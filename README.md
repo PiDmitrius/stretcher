@@ -51,7 +51,7 @@ nano /etc/systemd/system/stretcher.service \
 |--------|-------------|---------------|
 | `--listen` | Listen address and port | 127.0.0.1:8080 |
 | `--upstream` | Upstream server address and port | 127.0.0.1:80 |
-| `--timeout` | Request timeout in seconds | 12 |
+| `--timeout` | Request timeout in seconds | 36 |
 | `--window` | Time window for rate limiting in seconds | 12 |
 | `--target` | Target requests per window | 4 |
 | `--concurrency` | Maximum concurrent requests per IP | 64 |
@@ -67,7 +67,7 @@ stretcher --listen=0.0.0.0:8080 --upstream=127.0.0.1:80 --window=10 --target=6
 
 Full configuration example:
 ```bash
-stretcher --listen=127.0.0.1:8080 --upstream=127.0.0.1:80 --timeout=12 --window=12 --target=4 --concurrency=64 --maxbytes=65536 --debug=true
+stretcher --listen=127.0.0.1:8080 --upstream=127.0.0.1:80 --timeout=36 --window=12 --target=4 --concurrency=64 --maxbytes=65536 --debug=true
 ```
 
 ## Building from Source

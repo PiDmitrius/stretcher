@@ -48,17 +48,7 @@ var (
 	quant        float64
 	debug        bool
 
-	client = &http.Client{
-		Transport: &http.Transport{
-			DialContext: (&net.Dialer{
-				Timeout: time.Duration(timeout) * time.Second,
-			}).DialContext,
-			DisableCompression: true,
-		},
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
-	}
+	client *http.Client
 )
 
 type jsonMethod struct {
@@ -68,7 +58,7 @@ type jsonMethod struct {
 func main() {
 	flag.StringVar(&listen, "listen", "127.0.0.1:8080", "listen address")
 	flag.StringVar(&upstream, "upstream", "127.0.0.1:80", "upstream base URL (e.g. http://host:port)")
-	flag.IntVar(&timeout, "timeout", 12, "upstream timeout")
+	flag.IntVar(&timeout, "timeout", 36, "upstream timeout")
 	flag.Float64Var(&ttwindow, "window", 12.0, "sliding window seconds")
 	flag.Float64Var(&cctarget, "target", 4.0, "target in seconds")
 	flag.IntVar(&concurrency, "concurrency", 64, "maximum concurrent requests per IP")
@@ -101,7 +91,18 @@ func main() {
 		log.Fatalf("Failed to parse upstream URL: %v", err)
 	}
 
-	client.Timeout = time.Duration(timeout) * time.Second
+	client = &http.Client{
+		Transport: &http.Transport{
+			DialContext: (&net.Dialer{
+				Timeout: time.Duration(timeout) * time.Second,
+			}).DialContext,
+			DisableCompression: true,
+		},
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+		Timeout: time.Duration(timeout) * time.Second,
+	}
 
 	go cleanupIPStates()
 
