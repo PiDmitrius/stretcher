@@ -78,6 +78,8 @@ jobs:
           echo "PACKAGE_VERSION=$PACKAGE_VERSION" >> $GITHUB_ENV
 
       - name: Build Debian package
+        env:
+          CGO_ENABLED: 0
         run: |
           mkdir -p debian/usr/bin artifacts
           sed -i "s/^Version:.*/Version: $PACKAGE_VERSION/" debian/DEBIAN/control
