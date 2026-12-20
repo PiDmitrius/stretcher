@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"flag"
 	"io"
@@ -22,6 +23,7 @@ type requestEvent struct {
 	w        http.ResponseWriter
 	done     chan struct{}
 	enqueued time.Time
+	aborted  bool
 }
 
 type IPState struct {
@@ -45,6 +47,7 @@ var (
 	cctarget     float64
 	concurrency  int
 	maxbytes     int
+	rate         int
 	quant        float64
 	debug        bool
 
@@ -63,13 +66,18 @@ func main() {
 	flag.Float64Var(&cctarget, "target", 4.0, "target in seconds")
 	flag.IntVar(&concurrency, "concurrency", 64, "maximum concurrent requests per IP")
 	flag.IntVar(&maxbytes, "maxbytes", 65536, "max body bytes")
+	flag.IntVar(&rate, "rate", 0, "response bytes per second per IP (0 = unlimited)")
 	flag.BoolVar(&debug, "debug", true, "enable debug logging")
 	flag.Parse()
 
 	log.SetFlags(log.Ldate | log.Ltime)
 	log.Printf("Stretcher (%s)", Version)
-	log.Printf("Stretching %s -> %s (timeout: %d, window: %.0f, target: %.0f, concurrency: %d, maxbytes: %d, debug: %t)",
-		listen, upstream, timeout, ttwindow, cctarget, concurrency, maxbytes, debug)
+	log.Printf("Stretching %s -> %s (timeout: %d, window: %.0f, target: %.0f, concurrency: %d, maxbytes: %d, rate: %d, debug: %t)",
+		listen, upstream, timeout, ttwindow, cctarget, concurrency, maxbytes, rate, debug)
+
+	if rate < 0 || rate > 0 && maxbytes <= 0 {
+		log.Fatalf("Invalid rate %d with maxbytes %d", rate, maxbytes)
+	}
 
 	quant = ttwindow / cctarget
 
@@ -101,7 +109,6 @@ func main() {
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
-		Timeout: time.Duration(timeout) * time.Second,
 	}
 
 	go cleanupIPStates()
@@ -120,31 +127,33 @@ func cleanupIPStates() {
 	defer ticker.Stop()
 
 	for range ticker.C {
-		if len(ipStates) > 0 {
-			now := time.Now()
-			var toRemove []string
+		cleanupPass(window)
+	}
+}
 
-			mapLock.RLock()
-			for ip, state := range ipStates {
-				if state.queued == 0 && now.Sub(state.ttlast) > window {
-					toRemove = append(toRemove, ip)
-				}
-			}
-			mapLock.RUnlock()
+func cleanupPass(window time.Duration) {
+	now := time.Now()
+	var toRemove []string
 
-			if len(toRemove) > 0 {
-				mapLock.Lock()
-				for _, ip := range toRemove {
-					if state, exists := ipStates[ip]; exists {
-						if state.queued == 0 && now.Sub(state.ttlast) > window {
-							close(state.queue)
-							delete(ipStates, ip)
-						}
-					}
+	mapLock.RLock()
+	for ip, state := range ipStates {
+		if atomic.LoadInt32(&state.queued) == 0 && now.Sub(state.ttlast) > window {
+			toRemove = append(toRemove, ip)
+		}
+	}
+	mapLock.RUnlock()
+
+	if len(toRemove) > 0 {
+		mapLock.Lock()
+		for _, ip := range toRemove {
+			if state, exists := ipStates[ip]; exists {
+				if atomic.LoadInt32(&state.queued) == 0 && now.Sub(state.ttlast) > window {
+					close(state.queue)
+					delete(ipStates, ip)
 				}
-				mapLock.Unlock()
 			}
 		}
+		mapLock.Unlock()
 	}
 }
 
@@ -183,7 +192,7 @@ func logRequestComplete(state *IPState, uri string, cc float64, statusCode int) 
 	log.Printf("%s: %d (%d/%d/%d/%d): %s",
 		state.ip,
 		statusCode,
-		state.queued,
+		atomic.LoadInt32(&state.queued),
 		int(1000*state.cclast),
 		int(1000*state.ddlast),
 		int(1000*cc),
@@ -218,6 +227,11 @@ func enqueueHandler(w http.ResponseWriter, req *http.Request) {
 	<-e.done
 
 	atomic.AddInt32(&state.queued, -1)
+
+	// Breaks the connection so that an incomplete body is not taken for a complete response.
+	if e.aborted {
+		panic(http.ErrAbortHandler)
+	}
 }
 
 func getClientIP(req *http.Request) string {
@@ -244,7 +258,7 @@ func getIPState(w http.ResponseWriter, ip string) *IPState {
 
 	state, ok := ipStates[ip]
 	if ok {
-		if state.queued >= int32(concurrency) {
+		if atomic.LoadInt32(&state.queued) >= int32(concurrency) {
 			mapLock.Unlock()
 			http.Error(w, "Too Many Requests", http.StatusTooManyRequests)
 			return nil
@@ -337,10 +351,11 @@ func handleEvent(state *IPState, ev *requestEvent) {
 	}
 
 	ttaction := time.Now()
-	statusCode := proxyUpstream(w, req)
+	statusCode, paused, aborted := proxyUpstream(w, req)
+	ev.aborted = aborted
 
 	ttnow = time.Now()
-	cc := ttnow.Sub(ttaction).Seconds()
+	cc := (ttnow.Sub(ttaction) - paused).Seconds()
 
 	ttdiff = ttnow.Sub(state.ttlast).Seconds()
 	if ttdiff < ttwindow {
@@ -360,16 +375,26 @@ func handleEvent(state *IPState, ev *requestEvent) {
 	}
 }
 
-func proxyUpstream(w http.ResponseWriter, req *http.Request) int {
+func proxyUpstream(w http.ResponseWriter, req *http.Request) (int, time.Duration, bool) {
 	reqURL := *upstreamURL
 
 	reqURL.Path = req.URL.Path
 	reqURL.RawQuery = req.URL.RawQuery
 
-	upstreamReq, err := http.NewRequestWithContext(req.Context(), req.Method, reqURL.String(), req.Body)
+	ctx, cancel := context.WithCancel(req.Context())
+	defer cancel()
+
+	started := time.Now()
+	var deadline *time.Timer
+	if timeout > 0 {
+		deadline = time.AfterFunc(time.Duration(timeout)*time.Second, cancel)
+		defer deadline.Stop()
+	}
+
+	upstreamReq, err := http.NewRequestWithContext(ctx, req.Method, reqURL.String(), req.Body)
 	if err != nil {
 		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
-		return http.StatusInternalServerError
+		return http.StatusInternalServerError, 0, false
 	}
 
 	upstreamReq.Header = req.Header.Clone()
@@ -379,19 +404,19 @@ func proxyUpstream(w http.ResponseWriter, req *http.Request) int {
 
 	if err != nil {
 		if req.Context().Err() != nil {
-			return 0
+			return 0, 0, false
 		}
 
 		var statusCode int
 
-		if netErr, ok := err.(net.Error); ok && netErr.Timeout() {
+		if netErr, ok := err.(net.Error); ctx.Err() != nil || ok && netErr.Timeout() {
 			statusCode = http.StatusRequestTimeout
 			http.Error(w, "Upstream Timeout", statusCode)
 		} else {
 			statusCode = http.StatusServiceUnavailable
 			http.Error(w, "Upstream Error", statusCode)
 		}
-		return statusCode
+		return statusCode, 0, false
 	}
 
 	defer resp.Body.Close()
@@ -403,6 +428,91 @@ func proxyUpstream(w http.ResponseWriter, req *http.Request) int {
 
 	w.WriteHeader(resp.StatusCode)
 
-	io.Copy(w, resp.Body)
-	return resp.StatusCode
+	if rate == 0 {
+		_, err = io.Copy(w, resp.Body)
+		return resp.StatusCode, 0, err != nil
+	}
+
+	chunk := rate / 8
+	if chunk == 0 {
+		chunk = 1
+	}
+	if chunk > maxbytes {
+		chunk = maxbytes
+	}
+
+	// With rate, timeout limits the total time spent waiting for upstream; pacing is not counted.
+	left := time.Duration(timeout)*time.Second - time.Since(started)
+	// Time blocked on upstream or the client is not credited to the pacing schedule.
+	var due time.Time
+	read := func(p []byte) (int, error) {
+		if deadline != nil {
+			deadline.Reset(left)
+		}
+		start := time.Now()
+		n, err := resp.Body.Read(p)
+		waited := time.Since(start)
+		if deadline != nil {
+			deadline.Stop()
+			left -= waited
+		}
+		due = due.Add(waited)
+		if err != nil {
+			resp.Body.Close()
+		}
+		return n, err
+	}
+
+	rc := http.NewResponseController(w)
+	var paused time.Duration
+	write := func(b []byte) bool {
+		for len(b) > 0 {
+			p := b
+			if len(p) > chunk {
+				p = p[:chunk]
+			}
+			due = due.Add(time.Duration(float64(len(p)) / float64(rate) * float64(time.Second)))
+			if wait := time.Until(due); wait > 0 {
+				start := time.Now()
+				timer := time.NewTimer(wait)
+				select {
+				case <-timer.C:
+				case <-ctx.Done():
+					timer.Stop()
+				}
+				paused += time.Since(start)
+				if ctx.Err() != nil {
+					return false
+				}
+			}
+			start := time.Now()
+			if _, err := w.Write(p); err != nil || rc.Flush() != nil {
+				return false
+			}
+			due = due.Add(time.Since(start))
+			b = b[len(p):]
+		}
+		return true
+	}
+
+	// A body that fits into maxbytes is read at once and upstream is released before pacing.
+	buf := make([]byte, maxbytes)
+	n := 0
+	for n < len(buf) && err == nil {
+		var m int
+		m, err = read(buf[n:])
+		n += m
+	}
+
+	due = time.Now()
+	for err == nil || err == io.EOF {
+		if !write(buf[:n]) {
+			break
+		}
+		if err == io.EOF {
+			return resp.StatusCode, paused, false
+		}
+		n, err = read(buf[:chunk])
+	}
+	return resp.StatusCode, paused, true
 }

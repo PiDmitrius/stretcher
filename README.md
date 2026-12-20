@@ -4,6 +4,7 @@ Stretcher is a minimal request throttling proxy server written in Go (as a succe
 
 - Serializes requests per IP
 - Throttles requests based on their consumption
+- Limits response rate per IP
 - Configurable window and target
 - Easy to deploy and monitor
 - Built-in debug logging
@@ -51,11 +52,12 @@ nano /etc/systemd/system/stretcher.service \
 |--------|-------------|---------------|
 | `--listen` | Listen address and port | 127.0.0.1:8080 |
 | `--upstream` | Upstream server address and port | 127.0.0.1:80 |
-| `--timeout` | Request timeout in seconds | 36 |
+| `--timeout` | Upstream timeout in seconds, `0` = none; with `--rate`, time spent pacing the response is not counted | 36 |
 | `--window` | Time window for rate limiting in seconds | 12 |
 | `--target` | Target requests per window | 4 |
 | `--concurrency` | Maximum concurrent requests per IP | 64 |
-| `--maxbytes` | Maximum request body size in bytes | 65536 |
+| `--maxbytes` | Maximum request body size in bytes, also the response read-ahead with `--rate` | 65536 |
+| `--rate` | Response bytes per second per IP, `0` = unlimited | 0 |
 | `--debug` | Enable debug logging | true |
 
 ### Example Configuration
@@ -67,7 +69,7 @@ stretcher --listen=0.0.0.0:8080 --upstream=127.0.0.1:80 --window=10 --target=6
 
 Full configuration example:
 ```bash
-stretcher --listen=127.0.0.1:8080 --upstream=127.0.0.1:80 --timeout=36 --window=12 --target=4 --concurrency=64 --maxbytes=65536 --debug=true
+stretcher --listen=127.0.0.1:8080 --upstream=127.0.0.1:80 --timeout=36 --window=12 --target=4 --concurrency=64 --maxbytes=65536 --rate=0 --debug=true
 ```
 
 ## Building from Source
