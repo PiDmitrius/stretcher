@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"io"
 	"log"
@@ -18,31 +19,32 @@ import (
 
 var Version = "Go"
 
-type requestEvent struct {
-	req      *http.Request
-	w        http.ResponseWriter
-	done     chan struct{}
-	enqueued time.Time
-	aborted  bool
-}
+var copyBufs = sync.Pool{New: func() any {
+	b := make([]byte, 32*1024)
+	return &b
+}}
 
 type IPState struct {
-	queue  chan *requestEvent
-	queued int32
-	ttlast time.Time
-	cclast float64
-	ddlast float64
-	ip     string
+	queue    chan struct{}
+	queued   int32
+	reserved int64
+	ttlast   time.Time
+	next     time.Time
+	cclast   float64
+	ddlast   float64
+	ip       string
 }
 
 var (
 	ipStates     = make(map[string]*IPState)
-	mapLock      = &sync.RWMutex{}
+	mapLock      = &sync.Mutex{}
 	listen       string
 	upstream     string
 	upstreamHost string
 	upstreamURL  *url.URL
 	timeout      int
+	upidletime   int
+	upidleconns  int
 	ttwindow     float64
 	cctarget     float64
 	concurrency  int
@@ -62,6 +64,8 @@ func main() {
 	flag.StringVar(&listen, "listen", "127.0.0.1:8080", "listen address")
 	flag.StringVar(&upstream, "upstream", "127.0.0.1:80", "upstream base URL (e.g. http://host:port)")
 	flag.IntVar(&timeout, "timeout", 36, "upstream timeout")
+	flag.IntVar(&upidletime, "upidletime", 30, "upstream idle connection timeout (0 = unlimited)")
+	flag.IntVar(&upidleconns, "upidleconns", 100, "maximum idle upstream connections")
 	flag.Float64Var(&ttwindow, "window", 12.0, "sliding window seconds")
 	flag.Float64Var(&cctarget, "target", 4.0, "target in seconds")
 	flag.IntVar(&concurrency, "concurrency", 64, "maximum concurrent requests per IP")
@@ -72,11 +76,17 @@ func main() {
 
 	log.SetFlags(log.Ldate | log.Ltime)
 	log.Printf("Stretcher (%s)", Version)
-	log.Printf("Stretching %s -> %s (timeout: %d, window: %.0f, target: %.0f, concurrency: %d, maxbytes: %d, rate: %d, debug: %t)",
-		listen, upstream, timeout, ttwindow, cctarget, concurrency, maxbytes, rate, debug)
+	log.Printf("Stretching %s -> %s (timeout: %d, upidletime: %d, upidleconns: %d, window: %.0f, target: %.0f, concurrency: %d, maxbytes: %d, rate: %d, debug: %t)",
+		listen, upstream, timeout, upidletime, upidleconns, ttwindow, cctarget, concurrency, maxbytes, rate, debug)
 
 	if rate < 0 || rate > 0 && maxbytes <= 0 {
 		log.Fatalf("Invalid rate %d with maxbytes %d", rate, maxbytes)
+	}
+	if upidletime < 0 {
+		log.Fatalf("Invalid upidletime %d", upidletime)
+	}
+	if upidleconns <= 0 {
+		log.Fatalf("Invalid upidleconns %d", upidleconns)
 	}
 
 	quant = ttwindow / cctarget
@@ -99,17 +109,7 @@ func main() {
 		log.Fatalf("Failed to parse upstream URL: %v", err)
 	}
 
-	client = &http.Client{
-		Transport: &http.Transport{
-			DialContext: (&net.Dialer{
-				Timeout: time.Duration(timeout) * time.Second,
-			}).DialContext,
-			DisableCompression: true,
-		},
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
-	}
+	client = newClient()
 
 	go cleanupIPStates()
 
@@ -119,6 +119,22 @@ func main() {
 	}
 
 	log.Fatal(server.ListenAndServe())
+}
+
+func newClient() *http.Client {
+	return &http.Client{
+		Transport: &http.Transport{
+			DialContext: (&net.Dialer{
+				Timeout: time.Duration(timeout) * time.Second,
+			}).DialContext,
+			DisableCompression:  true,
+			MaxIdleConnsPerHost: upidleconns,
+			IdleConnTimeout:     time.Duration(upidletime) * time.Second,
+		},
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 }
 
 func cleanupIPStates() {
@@ -133,31 +149,16 @@ func cleanupIPStates() {
 
 func cleanupPass(window time.Duration) {
 	now := time.Now()
-	var toRemove []string
-
-	mapLock.RLock()
+	mapLock.Lock()
+	defer mapLock.Unlock()
 	for ip, state := range ipStates {
-		if atomic.LoadInt32(&state.queued) == 0 && now.Sub(state.ttlast) > window {
-			toRemove = append(toRemove, ip)
+		if atomic.LoadInt32(&state.queued) == 0 && now.Sub(state.ttlast) > window && now.Sub(state.next) > time.Second {
+			delete(ipStates, ip)
 		}
-	}
-	mapLock.RUnlock()
-
-	if len(toRemove) > 0 {
-		mapLock.Lock()
-		for _, ip := range toRemove {
-			if state, exists := ipStates[ip]; exists {
-				if atomic.LoadInt32(&state.queued) == 0 && now.Sub(state.ttlast) > window {
-					close(state.queue)
-					delete(ipStates, ip)
-				}
-			}
-		}
-		mapLock.Unlock()
 	}
 }
 
-func formatURI(req *http.Request) string {
+func formatURI(req *http.Request, body []byte) string {
 	uri := req.URL.Path
 	if uri == "" {
 		uri = "/"
@@ -167,19 +168,9 @@ func formatURI(req *http.Request) string {
 	}
 
 	if req.Method == http.MethodPost {
-		if req.Body != nil {
-			bodyBytes, err := io.ReadAll(req.Body)
-			if err == nil && len(bodyBytes) > 0 {
-				var jsonReq jsonMethod
-				if err := json.Unmarshal(bodyBytes, &jsonReq); err == nil && jsonReq.Method != "" {
-					uri = jsonReq.Method
-				} else {
-					uri += " (POST)"
-				}
-			} else {
-				uri += " (POST)"
-			}
-			req.Body = io.NopCloser(bytes.NewReader(bodyBytes))
+		var jsonReq jsonMethod
+		if err := json.Unmarshal(body, &jsonReq); err == nil && jsonReq.Method != "" {
+			uri = jsonReq.Method
 		} else {
 			uri += " (POST)"
 		}
@@ -215,23 +206,75 @@ func enqueueHandler(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 
-	e := &requestEvent{
-		req:      req,
-		w:        w,
-		done:     make(chan struct{}),
-		enqueued: time.Now(),
+	defer atomic.AddInt32(&state.queued, -1)
+	// The server watches for a closed connection only after the body ends, so bodies are read before queueing
+	// while the waiting ones of the IP fit in maxbytes; the rest wait unread.
+	var size int64
+	early := false
+	if req.Method == http.MethodPost {
+		size = req.ContentLength
+		if size < 0 {
+			size = int64(maxbytes)
+		}
+		if size > int64(maxbytes) {
+			http.Error(w, "Request Entity Too Large", http.StatusRequestEntityTooLarge)
+			return
+		}
+		if early = atomic.AddInt64(&state.reserved, size) <= int64(maxbytes); !early {
+			atomic.AddInt64(&state.reserved, -size)
+		}
 	}
 
-	state.queue <- e
-
-	<-e.done
-
-	atomic.AddInt32(&state.queued, -1)
-
-	// Breaks the connection so that an incomplete body is not taken for a complete response.
-	if e.aborted {
-		panic(http.ErrAbortHandler)
+	var body []byte
+	ok := true
+	if early {
+		body, ok = readBody(w, req)
 	}
+	if ok {
+		select {
+		case state.queue <- struct{}{}:
+		case <-req.Context().Done():
+			ok = false
+		}
+	}
+	if early {
+		atomic.AddInt64(&state.reserved, -size)
+	}
+	if !ok {
+		return
+	}
+	defer func() { <-state.queue }()
+
+	if req.Method == http.MethodPost && !early {
+		if body, ok = readBody(w, req); !ok {
+			return
+		}
+	}
+	handleEvent(state, w, req, body)
+}
+
+// readBody reads the POST body, answering 413 above maxbytes and 400 on a broken body, and passes it on with its length.
+func readBody(w http.ResponseWriter, req *http.Request) ([]byte, bool) {
+	var buf bytes.Buffer
+	if req.ContentLength > 0 {
+		// MinRead of spare room lets ReadFrom see EOF without growing.
+		buf.Grow(int(req.ContentLength) + bytes.MinRead)
+	}
+	if _, err := buf.ReadFrom(req.Body); err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			http.Error(w, "Request Entity Too Large", http.StatusRequestEntityTooLarge)
+		} else {
+			http.Error(w, "Bad Request", http.StatusBadRequest)
+		}
+		return nil, false
+	}
+	body := buf.Bytes()
+	req.Body, req.ContentLength = http.NoBody, int64(len(body))
+	if len(body) > 0 {
+		req.Body = io.NopCloser(bytes.NewReader(body))
+	}
+	return body, true
 }
 
 func getClientIP(req *http.Request) string {
@@ -255,47 +298,24 @@ func getClientIP(req *http.Request) string {
 
 func getIPState(w http.ResponseWriter, ip string) *IPState {
 	mapLock.Lock()
-
-	state, ok := ipStates[ip]
-	if ok {
-		if atomic.LoadInt32(&state.queued) >= int32(concurrency) {
-			mapLock.Unlock()
-			http.Error(w, "Too Many Requests", http.StatusTooManyRequests)
-			return nil
-		}
-		atomic.AddInt32(&state.queued, 1)
+	state := ipStates[ip]
+	if state == nil {
+		state = &IPState{queue: make(chan struct{}, 1), ip: ip}
+		ipStates[ip] = state
+	} else if atomic.LoadInt32(&state.queued) >= int32(concurrency) {
 		mapLock.Unlock()
-		return state
+		http.Error(w, "Too Many Requests", http.StatusTooManyRequests)
+		return nil
 	}
-
-	state = &IPState{
-		queue:  make(chan *requestEvent, concurrency),
-		queued: 1,
-		ttlast: time.Time{},
-		cclast: 0.0,
-		ddlast: 0.0,
-		ip:     ip,
-	}
-	ipStates[ip] = state
+	atomic.AddInt32(&state.queued, 1)
 	mapLock.Unlock()
-
-	go ipWorker(state)
 	return state
 }
 
-func ipWorker(state *IPState) {
-	for ev := range state.queue {
-		handleEvent(state, ev)
-		close(ev.done)
-	}
-}
-
-func handleEvent(state *IPState, ev *requestEvent) {
-	req := ev.req
-	w := ev.w
+func handleEvent(state *IPState, w http.ResponseWriter, req *http.Request, body []byte) {
 	var uri string
 	if debug {
-		uri = formatURI(req)
+		uri = formatURI(req, body)
 	}
 	ttnow := time.Now()
 
@@ -351,8 +371,7 @@ func handleEvent(state *IPState, ev *requestEvent) {
 	}
 
 	ttaction := time.Now()
-	statusCode, paused, aborted := proxyUpstream(w, req)
-	ev.aborted = aborted
+	statusCode, paused, aborted := proxyUpstream(state, w, req)
 
 	ttnow = time.Now()
 	cc := (ttnow.Sub(ttaction) - paused).Seconds()
@@ -373,12 +392,16 @@ func handleEvent(state *IPState, ev *requestEvent) {
 	if debug {
 		logRequestComplete(state, uri, cc, statusCode)
 	}
+	if aborted {
+		panic(http.ErrAbortHandler)
+	}
 }
 
-func proxyUpstream(w http.ResponseWriter, req *http.Request) (int, time.Duration, bool) {
+func proxyUpstream(state *IPState, w http.ResponseWriter, req *http.Request) (int, time.Duration, bool) {
 	reqURL := *upstreamURL
 
 	reqURL.Path = req.URL.Path
+	reqURL.RawPath = req.URL.RawPath
 	reqURL.RawQuery = req.URL.RawQuery
 
 	ctx, cancel := context.WithCancel(req.Context())
@@ -391,14 +414,14 @@ func proxyUpstream(w http.ResponseWriter, req *http.Request) (int, time.Duration
 		defer deadline.Stop()
 	}
 
-	upstreamReq, err := http.NewRequestWithContext(ctx, req.Method, reqURL.String(), req.Body)
-	if err != nil {
-		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
-		return http.StatusInternalServerError, 0, false
-	}
-
-	upstreamReq.Header = req.Header.Clone()
-	upstreamReq.Host = upstreamHost
+	upstreamReq := (&http.Request{
+		Method:        req.Method,
+		URL:           &reqURL,
+		Header:        req.Header,
+		Body:          req.Body,
+		ContentLength: req.ContentLength,
+		Host:          upstreamHost,
+	}).WithContext(ctx)
 
 	resp, err := client.Do(upstreamReq)
 
@@ -408,7 +431,6 @@ func proxyUpstream(w http.ResponseWriter, req *http.Request) (int, time.Duration
 		}
 
 		var statusCode int
-
 		if netErr, ok := err.(net.Error); ctx.Err() != nil || ok && netErr.Timeout() {
 			statusCode = http.StatusRequestTimeout
 			http.Error(w, "Upstream Timeout", statusCode)
@@ -427,43 +449,53 @@ func proxyUpstream(w http.ResponseWriter, req *http.Request) (int, time.Duration
 	}
 
 	w.WriteHeader(resp.StatusCode)
+	rc := http.NewResponseController(w)
 
 	if rate == 0 {
-		_, err = io.Copy(w, resp.Body)
-		return resp.StatusCode, 0, err != nil
+		bp := copyBufs.Get().(*[]byte)
+		defer copyBufs.Put(bp)
+		for first := true; ; first = false {
+			n, err := resp.Body.Read(*bp)
+			if n > 0 {
+				if _, err := w.Write((*bp)[:n]); err != nil {
+					return resp.StatusCode, 0, true
+				}
+			}
+			if err == io.EOF {
+				return resp.StatusCode, 0, false
+			}
+			// A full buffer bypasses the 4 KiB write buffers and leaves at most the chunk's CRLF behind;
+			// flushing it costs a write, so it is flushed only after the first read, for clients that wait for the CRLF.
+			if (first || n < len(*bp)) && rc.Flush() != nil || err != nil {
+				return resp.StatusCode, 0, true
+			}
+		}
 	}
 
-	chunk := rate / 8
-	if chunk == 0 {
-		chunk = 1
-	}
+	chunk := rate
 	if chunk > maxbytes {
 		chunk = maxbytes
 	}
 
-	// With rate, timeout limits the total time spent waiting for upstream; pacing is not counted.
 	left := time.Duration(timeout)*time.Second - time.Since(started)
-	// Time blocked on upstream or the client is not credited to the pacing schedule.
-	var due time.Time
 	read := func(p []byte) (int, error) {
+		start := time.Now()
 		if deadline != nil {
 			deadline.Reset(left)
 		}
-		start := time.Now()
 		n, err := resp.Body.Read(p)
-		waited := time.Since(start)
 		if deadline != nil {
 			deadline.Stop()
-			left -= waited
+			if left -= time.Since(start); left <= 0 || ctx.Err() != nil {
+				err = context.DeadlineExceeded
+			}
 		}
-		due = due.Add(waited)
 		if err != nil {
 			resp.Body.Close()
 		}
 		return n, err
 	}
 
-	rc := http.NewResponseController(w)
 	var paused time.Duration
 	write := func(b []byte) bool {
 		for len(b) > 0 {
@@ -471,40 +503,58 @@ func proxyUpstream(w http.ResponseWriter, req *http.Request) (int, time.Duration
 			if len(p) > chunk {
 				p = p[:chunk]
 			}
-			due = due.Add(time.Duration(float64(len(p)) / float64(rate) * float64(time.Second)))
-			if wait := time.Until(due); wait > 0 {
-				start := time.Now()
+			now := time.Now()
+			next := state.next
+			if floor := now.Add(-time.Second); next.Before(floor) {
+				next = floor
+			}
+			next = next.Add(time.Duration(len(p)) * time.Second / time.Duration(rate))
+			if wait := next.Sub(now); wait > 0 {
 				timer := time.NewTimer(wait)
 				select {
 				case <-timer.C:
 				case <-ctx.Done():
 					timer.Stop()
 				}
-				paused += time.Since(start)
+				paused += time.Since(now)
 				if ctx.Err() != nil {
 					return false
 				}
 			}
-			start := time.Now()
+			state.next = next
 			if _, err := w.Write(p); err != nil || rc.Flush() != nil {
 				return false
 			}
-			due = due.Add(time.Since(start))
 			b = b[len(p):]
 		}
 		return true
 	}
 
-	// A body that fits into maxbytes is read at once and upstream is released before pacing.
-	buf := make([]byte, maxbytes)
+	// Reading ahead up to maxbytes releases upstream before pacing when the body fits.
+	size, initial := maxbytes, maxbytes
+	if cl := resp.ContentLength; cl >= 0 && cl < int64(maxbytes) {
+		size, initial = int(cl), int(cl)
+	} else if cl < 0 && maxbytes > 4096 {
+		initial = 4096
+	}
+	buf := make([]byte, initial)
 	n := 0
-	for n < len(buf) && err == nil {
+	for err == nil && n < size {
+		if n == len(buf) {
+			grown := 2 * n
+			if grown > size {
+				grown = size
+			}
+			buf = append(buf, make([]byte, grown-n)...)
+		}
 		var m int
 		m, err = read(buf[n:])
 		n += m
 	}
+	if err == nil && int64(n) == resp.ContentLength {
+		err = io.EOF
+	}
 
-	due = time.Now()
 	for err == nil || err == io.EOF {
 		if !write(buf[:n]) {
 			break
