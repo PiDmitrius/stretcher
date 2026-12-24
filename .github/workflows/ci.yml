@@ -51,7 +51,7 @@ jobs:
         run: |
           ext=$([[ "$GOOS" == windows ]] && echo .exe) || true
           mkdir -p artifacts
-          go build -trimpath -ldflags "-s -w -X main.Version=$PACKAGE_VERSION" -o artifacts/stretcher-${GOOS}-${GOARCH}${ext} stretcher.go
+          go build -trimpath -ldflags "-s -w -X main.Version=$PACKAGE_VERSION" -o artifacts/stretcher-${GOOS}-${GOARCH}${ext} .
 
       - uses: actions/upload-artifact@v4
         with:
@@ -83,10 +83,11 @@ jobs:
           CGO_ENABLED: 0
         run: |
           mkdir -p debian/usr/bin artifacts
+          # Build before editing tracked files, so the binary records vcs.modified=false.
+          go build -trimpath -ldflags "-s -w -X main.Version=$PACKAGE_VERSION" -o debian/usr/bin/stretcher .
           sed -i "s/^Version:.*/Version: $PACKAGE_VERSION/" debian/DEBIAN/control
-          go build -trimpath -ldflags "-s -w -X main.Version=$PACKAGE_VERSION" -o debian/usr/bin/stretcher stretcher.go
           chmod 755 debian/DEBIAN/postinst debian/DEBIAN/prerm debian/DEBIAN/postrm debian/usr/bin/stretcher
-          dpkg-deb --build debian artifacts/stretcher_linux_amd64.deb
+          dpkg-deb --root-owner-group --build debian artifacts/stretcher_linux_amd64.deb
 
       - uses: actions/upload-artifact@v4
         with:
