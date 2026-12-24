@@ -14,7 +14,7 @@ Stretcher is a minimal request throttling proxy server written in Go (as a succe
 Download and install the latest Stretcher release for Linux (AMD64):
 
 ```bash
-curl -L -o stretcher.deb https://github.com/deemru/stretcher/releases/latest/download/stretcher_linux_amd64.deb \
+curl -L -o stretcher.deb https://github.com/PiDmitrius/stretcher/releases/latest/download/stretcher_linux_amd64.deb \
     && dpkg -i stretcher.deb \
     && unlink stretcher.deb \
     && service stretcher status
@@ -53,11 +53,13 @@ nano /etc/systemd/system/stretcher.service \
 | `--listen` | Listen address and port | 127.0.0.1:8080 |
 | `--upstream` | Upstream server address and port | 127.0.0.1:80 |
 | `--timeout` | Upstream timeout in seconds, `0` = none; with `--rate`, time spent pacing the response is not counted | 36 |
+| `--upidletime` | Upstream idle connection timeout in seconds, `0` = no idle timeout; keep it below the upstream idle timeout | 30 |
+| `--upidleconns` | Maximum idle upstream connections | 100 |
 | `--window` | Time window for rate limiting in seconds | 12 |
 | `--target` | Target requests per window | 4 |
 | `--concurrency` | Maximum concurrent requests per IP | 64 |
 | `--maxbytes` | Maximum request body size in bytes, also the response read-ahead with `--rate` | 65536 |
-| `--rate` | Response bytes per second per IP, `0` = unlimited | 0 |
+| `--rate` | Response bytes per second per IP, up to one second of it sent ahead; `0` = unlimited | 0 |
 | `--debug` | Enable debug logging | true |
 
 ### Example Configuration
@@ -69,7 +71,7 @@ stretcher --listen=0.0.0.0:8080 --upstream=127.0.0.1:80 --window=10 --target=6
 
 Full configuration example:
 ```bash
-stretcher --listen=127.0.0.1:8080 --upstream=127.0.0.1:80 --timeout=36 --window=12 --target=4 --concurrency=64 --maxbytes=65536 --rate=0 --debug=true
+stretcher --listen=127.0.0.1:8080 --upstream=127.0.0.1:80 --timeout=36 --upidletime=30 --upidleconns=100 --window=12 --target=4 --concurrency=64 --maxbytes=65536 --rate=0 --debug=true
 ```
 
 ## Building from Source
@@ -81,7 +83,7 @@ Build Stretcher from source code:
 sudo apt update && sudo apt install golang-go git -y
 
 # Clone and build
-git clone https://github.com/deemru/stretcher.git \
+git clone https://github.com/PiDmitrius/stretcher.git \
     && cd stretcher \
     && go build -trimpath -ldflags "-s -w" -o stretcher stretcher.go
 ```
