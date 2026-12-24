@@ -55,8 +55,8 @@ nano /etc/systemd/system/stretcher.service \
 | `--timeout` | Upstream timeout in seconds, `0` = none; with `--rate`, time spent pacing the response is not counted | 36 |
 | `--upidletime` | Upstream idle connection timeout in seconds, `0` = no idle timeout; keep it below the upstream idle timeout | 30 |
 | `--upidleconns` | Maximum idle upstream connections | 100 |
-| `--window` | Time window for rate limiting in seconds | 12 |
-| `--target` | Target requests per window | 4 |
+| `--window` | Time window for `--target` in seconds | 12 |
+| `--target` | Target proxying time per IP per window in seconds, excluding `--rate` pauses: the more of it an IP uses, the longer its next requests are delayed | 4 |
 | `--concurrency` | Maximum concurrent requests per IP | 64 |
 | `--maxbytes` | Maximum request body size in bytes, also the response read-ahead with `--rate` | 65536 |
 | `--rate` | Response bytes per second per IP, up to one second of it sent ahead; `0` = unlimited | 0 |
@@ -85,5 +85,5 @@ sudo apt update && sudo apt install golang-go git -y
 # Clone and build
 git clone https://github.com/PiDmitrius/stretcher.git \
     && cd stretcher \
-    && go build -trimpath -ldflags "-s -w" -o stretcher stretcher.go
+    && go build -trimpath -ldflags "-s -w" -o stretcher .
 ```
